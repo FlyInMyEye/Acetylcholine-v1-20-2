@@ -1,0 +1,297 @@
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'maven-publish'
+    id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+    id 'org.spongepowered.mixin' version '0.7.+'
+}
+
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+println "Java: ${System.getProperty 'java.version'}, JVM: ${System.getProperty 'java.vm.version'} (${System.getProperty 'java.vendor'}), Arch: ${System.getProperty 'os.arch'}"
+
+jarJar.enable()
+
+minecraft {
+    mappings channel: mapping_channel, version: mapping_version
+    copyIdeResources = true
+    accessTransformer = file('src/main/resources/META-INF/accesstransformer.cfg')
+
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'debug'
+            property 'mixin.env.remapRefMap', 'true'
+            property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
+
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+
+        client {
+            property 'forge.enabledGameTestNamespaces', mod_id
+        }
+
+        server {
+            property 'forge.enabledGameTestNamespaces', mod_id
+            args '--nogui'
+        }
+
+        gameTestServer {
+            property 'forge.enabledGameTestNamespaces', mod_id
+        }
+
+        data {
+            workingDirectory project.file('run-data')
+            args '--mod', mod_id, '--all', '--output', file('src/generated/resources/'), '--existing', file('src/main/resources/')
+        }
+    }
+}
+
+sourceSets {
+    main {
+        java {
+            srcDir 'src/main/java'
+        }
+        resources {
+            srcDir 'src/generated/resources'
+            srcDir layout.buildDirectory.dir('generated/member-remaps/resources')
+        }
+    }
+}
+
+repositories {
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    implementation project(':acetylcholine_core')
+    jarJar(project(':acetylcholine_core')) {
+        jarJar.ranged(it, '[1.0.0,2.0.0)')
+        jarJar.pin(it, '1.0.0')
+    }
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+}
+
+tasks.register('generateLayerMetadata') {
+    def outputDir = file("src/main/java/net/fly/acetylcholine_1_20_2")
+    outputs.dir outputDir
+
+    doLast {
+        outputDir.mkdirs()
+        file("${outputDir}/LayerMetadata.java").text = """\
+package net.fly.acetylcholine_1_20_2;
+
+public final class LayerMetadata {
+
+    public static final String SOURCE_VERSION = "${layer_source_version}";
+    public static final String TARGET_VERSION = "${layer_target_version}";
+    public static final String LAYER_ID = "${mod_id}";
+
+    private LayerMetadata() {}
+}
+"""
+    }
+}
+
+tasks.named('compileJava').configure {
+    dependsOn 'generateLayerMetadata'
+}
+
+def parseTsrg = { File file ->
+    Map<String, Map<String, Object>> classes = [:]
+    String currentClass = null
+    file.eachLine('UTF-8') { line ->
+        if (!line || line.trim().isEmpty()) {
+            return
+        }
+        int leadingWhitespace = 0
+        while (leadingWhitespace < line.length() && Character.isWhitespace(line.charAt(leadingWhitespace))) {
+            leadingWhitespace++
+        }
+        if (!Character.isWhitespace(line.charAt(0))) {
+            String[] parts = line.trim().split(/\s+/)
+            currentClass = parts[0]
+            classes[currentClass] = [fieldsByMapped: [:], methodsByMapped: [:]]
+            return
+        }
+        if (leadingWhitespace > 1) {
+            return
+        }
+        if (currentClass == null) {
+            return
+        }
+        String[] parts = line.trim().split(/\s+/)
+        if (parts.length == 2) {
+            classes[currentClass].fieldsByMapped[parts[0]] = parts[1]
+        } else if (parts.length >= 3) {
+            if (parts[0] == 'static' || parts[0].chars().allMatch { Character.isDigit(it) }) {
+                return
+            }
+            classes[currentClass].methodsByMapped[parts[0] + parts[1]] = [desc: parts[1], srg: parts[2]]
+        }
+    }
+    return classes
+}
+
+tasks.register('generateMemberRemaps') {
+    dependsOn ':acetylcholine_mappings:classes'
+    dependsOn 'createMcpToSrg'
+
+    def outputDir = layout.buildDirectory.dir('generated/member-remaps/resources')
+    outputs.dir outputDir
+
+    doLast {
+        File sourceTsrg = file("${rootProject.buildDir}/acetylcholine-mappings/v${layer_source_version.replace('.', '_')}/output.tsrg")
+        javaexec {
+            classpath = project(':acetylcholine_mappings').sourceSets.main.runtimeClasspath
+            mainClass = 'net.fly.acetylcholine.mappings.AcetylcholineMappingsMain'
+            args '--version', layer_source_version,
+                    '--output-root', "${rootProject.buildDir}/acetylcholine-mappings",
+                    '--cache-root', "${rootProject.projectDir}/acetylcholine_mappings/build/cache"
+        }
+        if (!sourceTsrg.exists()) {
+            throw new GradleException("Missing source TSRG at ${sourceTsrg}")
+        }
+
+        File targetTsrg = file("${projectDir}/build/createMcpToSrg/output.tsrg")
+        if (!targetTsrg.exists()) {
+            throw new GradleException("Missing target TSRG at ${targetTsrg}")
+        }
+
+        def layerJson = new JsonSlurper().parse(file('src/main/resources/acetylcholine-layer.json'))
+        Map<String, String> wrappedOwners = new HashMap<>((layerJson.remapClasses ?: [:]))
+
+        Map<String, Map<String, Object>> sourceClasses = parseTsrg(sourceTsrg)
+        Map<String, Map<String, Object>> targetClasses = parseTsrg(targetTsrg)
+
+        Map<String, String> fieldRemaps = [:]
+        Map<String, String> methodRemaps = [:]
+
+        sourceClasses.each { String owner, Map<String, Object> sourceClass ->
+            Map<String, Object> targetClass = targetClasses[owner]
+            if (targetClass == null) {
+                return
+            }
+
+            sourceClass.fieldsByMapped.each { String mappedName, String sourceSrg ->
+                String targetSrg = targetClass.fieldsByMapped[mappedName]
+                if (targetSrg != null) {
+                    fieldRemaps[owner + '.' + sourceSrg] = targetSrg
+                }
+            }
+
+            sourceClass.methodsByMapped.each { String mappedKey, Map sourceMethod ->
+                String mappedName = mappedKey.substring(0, mappedKey.indexOf('('))
+                if (mappedName.startsWith('lambda$') || mappedName == '<init>' || mappedName == '<clinit>') {
+                    return
+                }
+                Map targetMethod = targetClass.methodsByMapped[mappedKey]
+                if (targetMethod != null) {
+                    if (wrappedOwners.containsKey(owner)) {
+                        if (sourceMethod.srg != targetMethod.srg) {
+                            if (!mappedName.startsWith('lambda$')) {
+                                methodRemaps[wrappedOwners[owner] + '.' + sourceMethod.srg + sourceMethod.desc] = "act_1201_call_" + sourceMethod.srg
+                            }
+                        }
+                    } else {
+                        methodRemaps[owner + '.' + sourceMethod.srg + sourceMethod.desc] = targetMethod.srg
+                    }
+                }
+            }
+        }
+
+        File outDir = outputDir.get().asFile
+        outDir.mkdirs()
+        File outFile = new File(outDir, 'acetylcholine-member-remaps.json')
+        outFile.text = JsonOutput.prettyPrint(JsonOutput.toJson([
+                fieldRemaps : fieldRemaps,
+                methodRemaps: methodRemaps
+        ]))
+    }
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    dependsOn 'generateMemberRemaps'
+    var replaceProperties = [
+            minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
+            forge_version: forge_version, forge_version_range: forge_version_range,
+            loader_version_range: loader_version_range,
+            mod_id: mod_id, mod_name: mod_name, mod_license: mod_license, mod_version: mod_version,
+            mod_authors: mod_authors, mod_description: mod_description,
+            layer_source_version: layer_source_version, layer_target_version: layer_target_version,
+    ]
+    inputs.properties replaceProperties
+
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties + [project: project]
+    }
+}
+
+def manifestAttributes = [
+        'Specification-Title'     : mod_id,
+        'Specification-Vendor'    : mod_authors,
+        'Specification-Version'   : '1',
+        'Implementation-Title'    : project.name,
+        'Implementation-Version'  : project.jar.archiveVersion,
+        'Implementation-Vendor'   : mod_authors,
+        'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ"),
+        'FMLModType'              : 'MOD',
+        'MixinConfigs'            : "${mod_id}.mixins.json",
+]
+
+tasks.named('jar', Jar).configure {
+    archiveClassifier = 'slim'
+
+    manifest {
+        attributes(manifestAttributes)
+    }
+
+    finalizedBy 'reobfJar'
+}
+
+tasks.named('jarJar').configure {
+    archiveClassifier = ''
+
+    manifest {
+        attributes(manifestAttributes)
+    }
+
+    finalizedBy 'reobfJarJar'
+}
+
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+}
+
+publishing {
+    publications {
+        register('mavenJava', MavenPublication) {
+            artifact tasks.named('jarJar')
+        }
+    }
+    repositories {
+        maven {
+            url "file://${project.projectDir}/mcmodsrepo"
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
